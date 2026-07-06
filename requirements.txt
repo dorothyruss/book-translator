@@ -1,0 +1,8 @@
+# 翻译阅读器核心依赖
+# 安装方式: pip install -r requirements.txt
+
+flet>=0.21.0
+ebooklib>=0.18
+beautifulsoup4>=4.12.0
+lxml>=4.9.0
+argostranslate>=1.8.0
