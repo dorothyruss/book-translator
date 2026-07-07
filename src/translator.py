@@ -358,6 +358,159 @@ class Translator:
             time.sleep(0.5)
         return results
 
+    def lookup_word(self, word: str) -> dict:
+        """查询单词：返回 {translation, collocations}
+
+        - translation: 单词翻译（用 prompt 引导只回译文）
+        - collocations: 常用搭配列表（3-5 条）
+        - 不支持 LLM 时返回原始 translate() 结果 + 空搭配
+        """
+        word = (word or "").strip()
+        result = {"word": word, "translation": "", "collocations": []}
+
+        if not word:
+            return result
+
+        # 缓存 key：用 word 本身（小写）当 key，不带 hash；这样同一词多次查就命中
+        cache_key = f"word:{word.lower()}"
+        if cache_key in self._cache:
+            try:
+                cached = json.loads(self._cache[cache_key])
+                if isinstance(cached, dict) and cached.get("translation"):
+                    return cached
+            except Exception:
+                pass
+
+        provider = self._settings.provider if self._settings else None
+
+        # 1) LLM 查词（DeepSeek / OpenAI 兼容）—— 让模型直接返回 JSON
+        if provider in ("deepseek", "openai_compat"):
+            try:
+                data = self._llm_lookup(word)
+                if data and data.get("translation"):
+                    self._cache[cache_key] = json.dumps(data, ensure_ascii=False)
+                    self._save_cache()
+                    return data
+            except Exception:
+                pass
+
+        # 2) 兜底：用普通 translate 跑一次，搭配合空
+        try:
+            result["translation"] = self.translate(word)
+        except Exception:
+            result["translation"] = "[查词失败]"
+
+        self._cache[cache_key] = json.dumps(result, ensure_ascii=False)
+        self._save_cache()
+        return result
+
+    def _llm_lookup(self, word: str) -> dict | None:
+        """用 LLM 查单词，返回 {translation, collocations}"""
+        if not self._settings:
+            return None
+        api_key = self._settings.api_key.strip()
+        if not api_key:
+            return None
+
+        base_url = self._settings.base_url.rstrip("/")
+        model = self._settings.model.strip() or "deepseek-chat"
+
+        target_lang = self._current_to_lang or "zh"
+        target_name = self._lang_name(target_lang)
+
+        system_prompt = (
+            "You are a dictionary assistant. "
+            "Given a word/phrase, respond ONLY with a JSON object in this exact shape, "
+            "no markdown, no extra text:\n"
+            '{"translation": "<meaning in target language>", '
+            '"collocations": ["<phrase 1>", "<phrase 2>", "<phrase 3>"]}\n'
+            f"- translation: concise meaning(s) in {target_name}, separated by '; '\n"
+            "- collocations: 3-5 common collocations/phrases using this word, "
+            "  each formatted as '<phrase> — <meaning>' if translation is helpful, "
+            "  or just the phrase\n"
+            "- Keep collocations short and natural\n"
+            "- If the word is not a real word, set translation to empty string"
+        )
+
+        payload = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": word},
+            ],
+            "temperature": 0.2,
+            "stream": False,
+        }
+
+        url = f"{base_url}/v1/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        }
+        body = json.dumps(payload).encode("utf-8")
+
+        if self._httpx_available:
+            with httpx.Client(
+                timeout=30.0,
+                follow_redirects=True,
+                trust_env=False,
+                proxy=self._proxy,
+            ) as client:
+                resp = client.post(url, headers=headers, content=body)
+        else:
+            req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+            ctx = ssl.create_default_context()
+            with urllib.request.urlopen(req, timeout=30, context=ctx) as response:
+                raw = response.read().decode("utf-8")
+                resp = type("R", (), {"status_code": 200, "text": raw, "raise_for_status": lambda self: None})()
+
+        if resp.status_code != 200:
+            raise RuntimeError(f"HTTP {resp.status_code}")
+
+        data = json.loads(resp.text if hasattr(resp, "text") else resp.read().decode("utf-8"))
+        choices = data.get("choices") or []
+        if not choices:
+            return None
+        msg = choices[0].get("message") or {}
+        content = (msg.get("content") or "").strip()
+        if not content:
+            return None
+
+        # 容错：有时模型会包 ```json ... ```，剥掉
+        if content.startswith("```"):
+            content = content.strip("`")
+            if content.startswith("json"):
+                content = content[4:]
+            content = content.strip()
+
+        try:
+            parsed = json.loads(content)
+        except Exception:
+            # 兜底：当作普通翻译返回
+            return {"word": word, "translation": content, "collocations": []}
+
+        translation = (parsed.get("translation") or "").strip()
+        collocations = parsed.get("collocations") or []
+        if not isinstance(collocations, list):
+            collocations = []
+        # 过滤空
+        collocations = [str(c).strip() for c in collocations if str(c).strip()][:5]
+
+        return {"word": word, "translation": translation, "collocations": collocations}
+
+    @staticmethod
+    def _lang_name(code: str) -> str:
+        return {
+            "zh": "中文",
+            "en": "English",
+            "ja": "日本語",
+            "ko": "한국어",
+            "fr": "Français",
+            "de": "Deutsch",
+            "es": "Español",
+        }.get(code, code)
+
 
 # 常用语言对预设
 COMMON_LANG_PAIRS = [

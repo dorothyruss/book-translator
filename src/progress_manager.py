@@ -85,12 +85,17 @@ class VocabularyBook:
             encoding="utf-8",
         )
 
-    def add_word(self, word: str, context: str, translation: str, book_title: str) -> None:
-        """添加一个生词"""
+    def add_word(self, word: str, context: str, translation: str, book_title: str,
+                  collocations: list[str] | None = None) -> None:
+        """添加一个生词
+
+        collocations: 常用搭配列表（来自 LLM 查词结果），无则为空列表
+        """
         entry = {
             "word": word,
             "context": context,
             "translation": translation,
+            "collocations": list(collocations) if collocations else [],
             "book": book_title,
             "added_at": time.time(),
         }
@@ -98,18 +103,32 @@ class VocabularyBook:
         if not any(w.get("word") == word for w in self._words):
             self._words.append(entry)
             self._save()
+        else:
+            # 已存在则更新搭配信息（保留用户原来的翻译）
+            for w in self._words:
+                if w.get("word") == word:
+                    if collocations:
+                        w["collocations"] = list(collocations)
+                    if translation and not w.get("translation"):
+                        w["translation"] = translation
+                    self._save()
+                    break
 
     def get_all(self) -> list[dict]:
         return self._words
 
     def export_to_text(self, output_path: str | Path) -> None:
-        """导出生词本为纯文本"""
+        """导出生词本为纯文本（包含搭配）"""
         lines = []
         for w in self._words:
             lines.append(f"【{w['word']}】  {w['translation']}")
             if w.get("context"):
                 lines.append(f"  语境: {w['context']}")
-            lines.append(f"  出处: {w.get('book', '未知')}")
+            collocations = w.get("collocations") or []
+            if collocations:
+                lines.append(f"  搭配: {' / '.join(collocations)}")
+            if w.get("book"):
+                lines.append(f"  出处: {w['book']}")
             lines.append("")
         Path(output_path).write_text("\n".join(lines), encoding="utf-8")
 
@@ -123,3 +142,28 @@ class VocabularyBook:
                 w["translation"] = translation
                 break
         self._save()
+
+    def update_lookup(self, word: str, translation: str, collocations: list[str]) -> None:
+        """更新查词结果：翻译 + 常用搭配"""
+        for w in self._words:
+            if w.get("word") == word:
+                w["translation"] = translation
+                w["collocations"] = list(collocations)
+                self._save()
+                return
+        # 不在生词本里也写一份，方便下次自动填
+        self._words.append({
+            "word": word,
+            "context": "",
+            "translation": translation,
+            "collocations": list(collocations),
+            "book": "",
+            "added_at": time.time(),
+        })
+        self._save()
+
+    def get_collocations(self, word: str) -> list[str]:
+        for w in self._words:
+            if w.get("word") == word:
+                return list(w.get("collocations") or [])
+        return []
